@@ -1,0 +1,312 @@
+// examples/pe_bench.hpp —— p4e 拓扑的批量版（gen_pcnet 的 op 序列，机械改写）
+//
+// 与 experiments/results/p4e/gen_pcnet.hpp 的唯一区别：
+//   * 每样本张量（M_x/M_h 与全部 f_*/g_*/gs_*/l_* 中间量）加 b=B；
+//   * 权重/选择子（T/B/P/sel0/onesK1）保持 b=1，批量时共享；
+//   * dT*/dB* 保持 b=1，语义是"沿 batch 求和后的共享权重梯度"；
+//   * 原 dB += G（两样本张量相加）在批量下改为 sum_rows(G) 先沿 batch 求和，再加；
+//   * 学习率从常量变成构造参数 lr。
+// 形状与 op 顺序原样保留，便于和研究侧 gen_pcnet 逐 op 对照。
+#pragma once
+#include <pcml.h>
+
+namespace pe_bench {
+
+struct PeModel {
+    PeModel(pc::Program& pr, pc::i32 B, float lr, bool stable_grads = false,
+            bool stable_all = false)
+        : pr(pr), B(B), lr(lr), stable_grads(stable_grads), stable_all(stable_all) {}
+    pc::Program& pr;
+    pc::i32 B;
+    float lr;
+    bool stable_grads;   // 差分测试用：梯度缓冲改 state，避免被区间复用覆盖
+    bool stable_all;     // 诊断用：全部中间量改 state，可逐张量对数
+    pc::Tens M_x;
+    pc::Tens M_h;
+    pc::Tens T_xh;
+    pc::Tens B_xh;
+    pc::Tens P_xh;
+    pc::Tens T_hx;
+    pc::Tens B_hx;
+    pc::Tens P_hx;
+    pc::Tens sel0;
+    pc::Tens onesK1;
+    pc::Tens dT_xh_78;
+    pc::Tens dT2_xh_80;
+    pc::Tens dB_xh_81;
+    pc::Tens dT_hx_105;
+    pc::Tens dT2_hx_107;
+    pc::Tens dB_hx_108;
+    pc::Tens b_sumG_xh;
+    pc::Tens b_sumG_hx;
+    void build();
+
+    // 固定 seed 的确定性初始化：B 不变则逐位可复现
+    void init_bench();
+};
+
+inline void PeModel::build() {
+    M_x = pr.state("M_x", pc::shb(B, 2, 64));
+    M_h = pr.state("M_h", pc::shb(B, 2, 32));
+    T_xh = pr.state("T_xh", pc::sh(64, 32));
+    B_xh = pr.state("B_xh", pc::sh(1, 32));
+    P_xh = pr.state("P_xh", pc::sh(2, 32));
+    T_hx = pr.state("T_hx", pc::sh(32, 64));
+    B_hx = pr.state("B_hx", pc::sh(1, 64));
+    P_hx = pr.state("P_hx", pc::sh(2, 64));
+    sel0 = pr.state("sel0", pc::sh(1, 2));
+    onesK1 = pr.state("onesK1", pc::sh(2, 1));
+    pc::Tens f_xh_Z_1 = stable_all ? pr.state("f_xh_Z_1", pc::shb(B, 2, 32)) : pr.temp("f_xh_Z_1", pc::shb(B, 2, 32));
+    pc::Tens f_xh_Z0_2 = stable_all ? pr.state("f_xh_Z0_2", pc::shb(B, 1, 32)) : pr.temp("f_xh_Z0_2", pc::shb(B, 1, 32));
+    pc::Tens f_xh_z_3 = stable_all ? pr.state("f_xh_z_3", pc::shb(B, 1, 32)) : pr.temp("f_xh_z_3", pc::shb(B, 1, 32));
+    pc::Tens f_xh_p0_4 = stable_all ? pr.state("f_xh_p0_4", pc::shb(B, 1, 32)) : pr.temp("f_xh_p0_4", pc::shb(B, 1, 32));
+    pc::Tens f_xh_D0_5 = stable_all ? pr.state("f_xh_D0_5", pc::shb(B, 1, 32)) : pr.temp("f_xh_D0_5", pc::shb(B, 1, 32));
+    pc::Tens f_xh_Drep_6 = stable_all ? pr.state("f_xh_Drep_6", pc::shb(B, 2, 32)) : pr.temp("f_xh_Drep_6", pc::shb(B, 2, 32));
+    pc::Tens f_xh_W_7 = stable_all ? pr.state("f_xh_W_7", pc::shb(B, 2, 32)) : pr.temp("f_xh_W_7", pc::shb(B, 2, 32));
+    pc::Tens f_xh_corr0_8 = stable_all ? pr.state("f_xh_corr0_8", pc::shb(B, 1, 32)) : pr.temp("f_xh_corr0_8", pc::shb(B, 1, 32));
+    pc::Tens f_xh_tmp_9 = stable_all ? pr.state("f_xh_tmp_9", pc::shb(B, 1, 32)) : pr.temp("f_xh_tmp_9", pc::shb(B, 1, 32));
+    pc::Tens f_xh_corr_10 = stable_all ? pr.state("f_xh_corr_10", pc::shb(B, 2, 32)) : pr.temp("f_xh_corr_10", pc::shb(B, 2, 32));
+    pc::Tens f_xh_pred_11 = stable_all ? pr.state("f_xh_pred_11", pc::shb(B, 2, 32)) : pr.temp("f_xh_pred_11", pc::shb(B, 2, 32));
+    pc::Tens f_xh_E_12 = stable_all ? pr.state("f_xh_E_12", pc::shb(B, 2, 32)) : pr.temp("f_xh_E_12", pc::shb(B, 2, 32));
+    pc::Tens f_xh_w_13 = stable_all ? pr.state("f_xh_w_13", pc::shb(B, 2, 32)) : pr.temp("f_xh_w_13", pc::shb(B, 2, 32));
+    pc::Tens f_xh_U_14 = stable_all ? pr.state("f_xh_U_14", pc::shb(B, 2, 32)) : pr.temp("f_xh_U_14", pc::shb(B, 2, 32));
+    pc::Tens f_hx_Z_15 = stable_all ? pr.state("f_hx_Z_15", pc::shb(B, 2, 64)) : pr.temp("f_hx_Z_15", pc::shb(B, 2, 64));
+    pc::Tens f_hx_Z0_16 = stable_all ? pr.state("f_hx_Z0_16", pc::shb(B, 1, 64)) : pr.temp("f_hx_Z0_16", pc::shb(B, 1, 64));
+    pc::Tens f_hx_z_17 = stable_all ? pr.state("f_hx_z_17", pc::shb(B, 1, 64)) : pr.temp("f_hx_z_17", pc::shb(B, 1, 64));
+    pc::Tens f_hx_p0_18 = stable_all ? pr.state("f_hx_p0_18", pc::shb(B, 1, 64)) : pr.temp("f_hx_p0_18", pc::shb(B, 1, 64));
+    pc::Tens f_hx_D0_19 = stable_all ? pr.state("f_hx_D0_19", pc::shb(B, 1, 64)) : pr.temp("f_hx_D0_19", pc::shb(B, 1, 64));
+    pc::Tens f_hx_Drep_20 = stable_all ? pr.state("f_hx_Drep_20", pc::shb(B, 2, 64)) : pr.temp("f_hx_Drep_20", pc::shb(B, 2, 64));
+    pc::Tens f_hx_W_21 = stable_all ? pr.state("f_hx_W_21", pc::shb(B, 2, 64)) : pr.temp("f_hx_W_21", pc::shb(B, 2, 64));
+    pc::Tens f_hx_corr0_22 = stable_all ? pr.state("f_hx_corr0_22", pc::shb(B, 1, 64)) : pr.temp("f_hx_corr0_22", pc::shb(B, 1, 64));
+    pc::Tens f_hx_tmp_23 = stable_all ? pr.state("f_hx_tmp_23", pc::shb(B, 1, 64)) : pr.temp("f_hx_tmp_23", pc::shb(B, 1, 64));
+    pc::Tens f_hx_corr_24 = stable_all ? pr.state("f_hx_corr_24", pc::shb(B, 2, 64)) : pr.temp("f_hx_corr_24", pc::shb(B, 2, 64));
+    pc::Tens f_hx_pred_25 = stable_all ? pr.state("f_hx_pred_25", pc::shb(B, 2, 64)) : pr.temp("f_hx_pred_25", pc::shb(B, 2, 64));
+    pc::Tens f_hx_E_26 = stable_all ? pr.state("f_hx_E_26", pc::shb(B, 2, 64)) : pr.temp("f_hx_E_26", pc::shb(B, 2, 64));
+    pc::Tens f_hx_w_27 = stable_all ? pr.state("f_hx_w_27", pc::shb(B, 2, 64)) : pr.temp("f_hx_w_27", pc::shb(B, 2, 64));
+    pc::Tens f_hx_U_28 = stable_all ? pr.state("f_hx_U_28", pc::shb(B, 2, 64)) : pr.temp("f_hx_U_28", pc::shb(B, 2, 64));
+    pc::Tens g_x_29 = stable_all ? pr.state("g_x_29", pc::shb(B, 2, 64)) : pr.temp("g_x_29", pc::shb(B, 2, 64));
+    pc::Tens gs_xh_30 = stable_all ? pr.state("gs_xh_30", pc::shb(B, 2, 64)) : pr.temp("gs_xh_30", pc::shb(B, 2, 64));
+    pc::Tens gs2_xh_WZ_31 = stable_all ? pr.state("gs2_xh_WZ_31", pc::shb(B, 2, 32)) : pr.temp("gs2_xh_WZ_31", pc::shb(B, 2, 32));
+    pc::Tens gs2_xh_WZ0_32 = stable_all ? pr.state("gs2_xh_WZ0_32", pc::shb(B, 1, 32)) : pr.temp("gs2_xh_WZ0_32", pc::shb(B, 1, 32));
+    pc::Tens gs2_xh_WZ0rep_33 = stable_all ? pr.state("gs2_xh_WZ0rep_33", pc::shb(B, 2, 32)) : pr.temp("gs2_xh_WZ0rep_33", pc::shb(B, 2, 32));
+    pc::Tens gs2_xh_WZrest_34 = stable_all ? pr.state("gs2_xh_WZrest_34", pc::shb(B, 2, 32)) : pr.temp("gs2_xh_WZrest_34", pc::shb(B, 2, 32));
+    pc::Tens gs2_xh_C_35 = stable_all ? pr.state("gs2_xh_C_35", pc::shb(B, 1, 32)) : pr.temp("gs2_xh_C_35", pc::shb(B, 1, 32));
+    pc::Tens gs2_xh_Ctmp_36 = stable_all ? pr.state("gs2_xh_Ctmp_36", pc::shb(B, 1, 32)) : pr.temp("gs2_xh_Ctmp_36", pc::shb(B, 1, 32));
+    pc::Tens gs2_xh_Crep_37 = stable_all ? pr.state("gs2_xh_Crep_37", pc::shb(B, 2, 32)) : pr.temp("gs2_xh_Crep_37", pc::shb(B, 2, 32));
+    pc::Tens gs2_xh_Gfull_38 = stable_all ? pr.state("gs2_xh_Gfull_38", pc::shb(B, 2, 32)) : pr.temp("gs2_xh_Gfull_38", pc::shb(B, 2, 32));
+    pc::Tens gs2_xh_G_39 = stable_all ? pr.state("gs2_xh_G_39", pc::shb(B, 1, 32)) : pr.temp("gs2_xh_G_39", pc::shb(B, 1, 32));
+    pc::Tens gsG_xh_40 = stable_all ? pr.state("gsG_xh_40", pc::shb(B, 1, 64)) : pr.temp("gsG_xh_40", pc::shb(B, 1, 64));
+    pc::Tens gsGrep_xh_41 = stable_all ? pr.state("gsGrep_xh_41", pc::shb(B, 2, 64)) : pr.temp("gsGrep_xh_41", pc::shb(B, 2, 64));
+    pc::Tens g_h_42 = stable_all ? pr.state("g_h_42", pc::shb(B, 2, 32)) : pr.temp("g_h_42", pc::shb(B, 2, 32));
+    pc::Tens gs_hx_43 = stable_all ? pr.state("gs_hx_43", pc::shb(B, 2, 32)) : pr.temp("gs_hx_43", pc::shb(B, 2, 32));
+    pc::Tens gs2_hx_WZ_44 = stable_all ? pr.state("gs2_hx_WZ_44", pc::shb(B, 2, 64)) : pr.temp("gs2_hx_WZ_44", pc::shb(B, 2, 64));
+    pc::Tens gs2_hx_WZ0_45 = stable_all ? pr.state("gs2_hx_WZ0_45", pc::shb(B, 1, 64)) : pr.temp("gs2_hx_WZ0_45", pc::shb(B, 1, 64));
+    pc::Tens gs2_hx_WZ0rep_46 = stable_all ? pr.state("gs2_hx_WZ0rep_46", pc::shb(B, 2, 64)) : pr.temp("gs2_hx_WZ0rep_46", pc::shb(B, 2, 64));
+    pc::Tens gs2_hx_WZrest_47 = stable_all ? pr.state("gs2_hx_WZrest_47", pc::shb(B, 2, 64)) : pr.temp("gs2_hx_WZrest_47", pc::shb(B, 2, 64));
+    pc::Tens gs2_hx_C_48 = stable_all ? pr.state("gs2_hx_C_48", pc::shb(B, 1, 64)) : pr.temp("gs2_hx_C_48", pc::shb(B, 1, 64));
+    pc::Tens gs2_hx_Ctmp_49 = stable_all ? pr.state("gs2_hx_Ctmp_49", pc::shb(B, 1, 64)) : pr.temp("gs2_hx_Ctmp_49", pc::shb(B, 1, 64));
+    pc::Tens gs2_hx_Crep_50 = stable_all ? pr.state("gs2_hx_Crep_50", pc::shb(B, 2, 64)) : pr.temp("gs2_hx_Crep_50", pc::shb(B, 2, 64));
+    pc::Tens gs2_hx_Gfull_51 = stable_all ? pr.state("gs2_hx_Gfull_51", pc::shb(B, 2, 64)) : pr.temp("gs2_hx_Gfull_51", pc::shb(B, 2, 64));
+    pc::Tens gs2_hx_G_52 = stable_all ? pr.state("gs2_hx_G_52", pc::shb(B, 1, 64)) : pr.temp("gs2_hx_G_52", pc::shb(B, 1, 64));
+    pc::Tens gsG_hx_53 = stable_all ? pr.state("gsG_hx_53", pc::shb(B, 1, 32)) : pr.temp("gsG_hx_53", pc::shb(B, 1, 32));
+    pc::Tens gsGrep_hx_54 = stable_all ? pr.state("gsGrep_hx_54", pc::shb(B, 2, 32)) : pr.temp("gsGrep_hx_54", pc::shb(B, 2, 32));
+    pc::Tens l_xh_Z_55 = stable_all ? pr.state("l_xh_Z_55", pc::shb(B, 2, 32)) : pr.temp("l_xh_Z_55", pc::shb(B, 2, 32));
+    pc::Tens l_xh_Z0_56 = stable_all ? pr.state("l_xh_Z0_56", pc::shb(B, 1, 32)) : pr.temp("l_xh_Z0_56", pc::shb(B, 1, 32));
+    pc::Tens l_xh_z_57 = stable_all ? pr.state("l_xh_z_57", pc::shb(B, 1, 32)) : pr.temp("l_xh_z_57", pc::shb(B, 1, 32));
+    pc::Tens l_xh_p0_58 = stable_all ? pr.state("l_xh_p0_58", pc::shb(B, 1, 32)) : pr.temp("l_xh_p0_58", pc::shb(B, 1, 32));
+    pc::Tens l_xh_D0_59 = stable_all ? pr.state("l_xh_D0_59", pc::shb(B, 1, 32)) : pr.temp("l_xh_D0_59", pc::shb(B, 1, 32));
+    pc::Tens l_xh_Drep_60 = stable_all ? pr.state("l_xh_Drep_60", pc::shb(B, 2, 32)) : pr.temp("l_xh_Drep_60", pc::shb(B, 2, 32));
+    pc::Tens l_xh_W_61 = stable_all ? pr.state("l_xh_W_61", pc::shb(B, 2, 32)) : pr.temp("l_xh_W_61", pc::shb(B, 2, 32));
+    pc::Tens l_xh_corr0_62 = stable_all ? pr.state("l_xh_corr0_62", pc::shb(B, 1, 32)) : pr.temp("l_xh_corr0_62", pc::shb(B, 1, 32));
+    pc::Tens l_xh_tmp_63 = stable_all ? pr.state("l_xh_tmp_63", pc::shb(B, 1, 32)) : pr.temp("l_xh_tmp_63", pc::shb(B, 1, 32));
+    pc::Tens l_xh_corr_64 = stable_all ? pr.state("l_xh_corr_64", pc::shb(B, 2, 32)) : pr.temp("l_xh_corr_64", pc::shb(B, 2, 32));
+    pc::Tens l_xh_pred_65 = stable_all ? pr.state("l_xh_pred_65", pc::shb(B, 2, 32)) : pr.temp("l_xh_pred_65", pc::shb(B, 2, 32));
+    pc::Tens l_xh_E_66 = stable_all ? pr.state("l_xh_E_66", pc::shb(B, 2, 32)) : pr.temp("l_xh_E_66", pc::shb(B, 2, 32));
+    pc::Tens l_xh_w_67 = stable_all ? pr.state("l_xh_w_67", pc::shb(B, 2, 32)) : pr.temp("l_xh_w_67", pc::shb(B, 2, 32));
+    pc::Tens l_xh_U_68 = stable_all ? pr.state("l_xh_U_68", pc::shb(B, 2, 32)) : pr.temp("l_xh_U_68", pc::shb(B, 2, 32));
+    pc::Tens l_xh_WZ_69 = stable_all ? pr.state("l_xh_WZ_69", pc::shb(B, 2, 32)) : pr.temp("l_xh_WZ_69", pc::shb(B, 2, 32));
+    pc::Tens l_xh_WZ0_70 = stable_all ? pr.state("l_xh_WZ0_70", pc::shb(B, 1, 32)) : pr.temp("l_xh_WZ0_70", pc::shb(B, 1, 32));
+    pc::Tens l_xh_WZ0rep_71 = stable_all ? pr.state("l_xh_WZ0rep_71", pc::shb(B, 2, 32)) : pr.temp("l_xh_WZ0rep_71", pc::shb(B, 2, 32));
+    pc::Tens l_xh_WZrest_72 = stable_all ? pr.state("l_xh_WZrest_72", pc::shb(B, 2, 32)) : pr.temp("l_xh_WZrest_72", pc::shb(B, 2, 32));
+    pc::Tens l_xh_C_73 = stable_all ? pr.state("l_xh_C_73", pc::shb(B, 1, 32)) : pr.temp("l_xh_C_73", pc::shb(B, 1, 32));
+    pc::Tens l_xh_Ctmp_74 = stable_all ? pr.state("l_xh_Ctmp_74", pc::shb(B, 1, 32)) : pr.temp("l_xh_Ctmp_74", pc::shb(B, 1, 32));
+    pc::Tens l_xh_Crep_75 = stable_all ? pr.state("l_xh_Crep_75", pc::shb(B, 2, 32)) : pr.temp("l_xh_Crep_75", pc::shb(B, 2, 32));
+    pc::Tens l_xh_Gfull_76 = stable_all ? pr.state("l_xh_Gfull_76", pc::shb(B, 2, 32)) : pr.temp("l_xh_Gfull_76", pc::shb(B, 2, 32));
+    pc::Tens l_xh_G_77 = stable_all ? pr.state("l_xh_G_77", pc::shb(B, 1, 32)) : pr.temp("l_xh_G_77", pc::shb(B, 1, 32));
+    dT_xh_78 = stable_grads ? pr.state("dT_xh_78", pc::sh(64, 32)) : pr.temp("dT_xh_78", pc::sh(64, 32));
+    pc::Tens dT0_xh_79 = stable_all ? pr.state("dT0_xh_79", pc::shb(B, 1, 64)) : pr.temp("dT0_xh_79", pc::shb(B, 1, 64));
+    dT2_xh_80 = stable_grads ? pr.state("dT2_xh_80", pc::sh(64, 32)) : pr.temp("dT2_xh_80", pc::sh(64, 32));
+    dB_xh_81 = stable_grads ? pr.state("dB_xh_81", pc::sh(1, 32)) : pr.temp("dB_xh_81", pc::sh(1, 32));
+    pc::Tens l_hx_Z_82 = stable_all ? pr.state("l_hx_Z_82", pc::shb(B, 2, 64)) : pr.temp("l_hx_Z_82", pc::shb(B, 2, 64));
+    pc::Tens l_hx_Z0_83 = stable_all ? pr.state("l_hx_Z0_83", pc::shb(B, 1, 64)) : pr.temp("l_hx_Z0_83", pc::shb(B, 1, 64));
+    pc::Tens l_hx_z_84 = stable_all ? pr.state("l_hx_z_84", pc::shb(B, 1, 64)) : pr.temp("l_hx_z_84", pc::shb(B, 1, 64));
+    pc::Tens l_hx_p0_85 = stable_all ? pr.state("l_hx_p0_85", pc::shb(B, 1, 64)) : pr.temp("l_hx_p0_85", pc::shb(B, 1, 64));
+    pc::Tens l_hx_D0_86 = stable_all ? pr.state("l_hx_D0_86", pc::shb(B, 1, 64)) : pr.temp("l_hx_D0_86", pc::shb(B, 1, 64));
+    pc::Tens l_hx_Drep_87 = stable_all ? pr.state("l_hx_Drep_87", pc::shb(B, 2, 64)) : pr.temp("l_hx_Drep_87", pc::shb(B, 2, 64));
+    pc::Tens l_hx_W_88 = stable_all ? pr.state("l_hx_W_88", pc::shb(B, 2, 64)) : pr.temp("l_hx_W_88", pc::shb(B, 2, 64));
+    pc::Tens l_hx_corr0_89 = stable_all ? pr.state("l_hx_corr0_89", pc::shb(B, 1, 64)) : pr.temp("l_hx_corr0_89", pc::shb(B, 1, 64));
+    pc::Tens l_hx_tmp_90 = stable_all ? pr.state("l_hx_tmp_90", pc::shb(B, 1, 64)) : pr.temp("l_hx_tmp_90", pc::shb(B, 1, 64));
+    pc::Tens l_hx_corr_91 = stable_all ? pr.state("l_hx_corr_91", pc::shb(B, 2, 64)) : pr.temp("l_hx_corr_91", pc::shb(B, 2, 64));
+    pc::Tens l_hx_pred_92 = stable_all ? pr.state("l_hx_pred_92", pc::shb(B, 2, 64)) : pr.temp("l_hx_pred_92", pc::shb(B, 2, 64));
+    pc::Tens l_hx_E_93 = stable_all ? pr.state("l_hx_E_93", pc::shb(B, 2, 64)) : pr.temp("l_hx_E_93", pc::shb(B, 2, 64));
+    pc::Tens l_hx_w_94 = stable_all ? pr.state("l_hx_w_94", pc::shb(B, 2, 64)) : pr.temp("l_hx_w_94", pc::shb(B, 2, 64));
+    pc::Tens l_hx_U_95 = stable_all ? pr.state("l_hx_U_95", pc::shb(B, 2, 64)) : pr.temp("l_hx_U_95", pc::shb(B, 2, 64));
+    pc::Tens l_hx_WZ_96 = stable_all ? pr.state("l_hx_WZ_96", pc::shb(B, 2, 64)) : pr.temp("l_hx_WZ_96", pc::shb(B, 2, 64));
+    pc::Tens l_hx_WZ0_97 = stable_all ? pr.state("l_hx_WZ0_97", pc::shb(B, 1, 64)) : pr.temp("l_hx_WZ0_97", pc::shb(B, 1, 64));
+    pc::Tens l_hx_WZ0rep_98 = stable_all ? pr.state("l_hx_WZ0rep_98", pc::shb(B, 2, 64)) : pr.temp("l_hx_WZ0rep_98", pc::shb(B, 2, 64));
+    pc::Tens l_hx_WZrest_99 = stable_all ? pr.state("l_hx_WZrest_99", pc::shb(B, 2, 64)) : pr.temp("l_hx_WZrest_99", pc::shb(B, 2, 64));
+    pc::Tens l_hx_C_100 = stable_all ? pr.state("l_hx_C_100", pc::shb(B, 1, 64)) : pr.temp("l_hx_C_100", pc::shb(B, 1, 64));
+    pc::Tens l_hx_Ctmp_101 = stable_all ? pr.state("l_hx_Ctmp_101", pc::shb(B, 1, 64)) : pr.temp("l_hx_Ctmp_101", pc::shb(B, 1, 64));
+    pc::Tens l_hx_Crep_102 = stable_all ? pr.state("l_hx_Crep_102", pc::shb(B, 2, 64)) : pr.temp("l_hx_Crep_102", pc::shb(B, 2, 64));
+    pc::Tens l_hx_Gfull_103 = stable_all ? pr.state("l_hx_Gfull_103", pc::shb(B, 2, 64)) : pr.temp("l_hx_Gfull_103", pc::shb(B, 2, 64));
+    pc::Tens l_hx_G_104 = stable_all ? pr.state("l_hx_G_104", pc::shb(B, 1, 64)) : pr.temp("l_hx_G_104", pc::shb(B, 1, 64));
+    dT_hx_105 = stable_grads ? pr.state("dT_hx_105", pc::sh(32, 64)) : pr.temp("dT_hx_105", pc::sh(32, 64));
+    pc::Tens dT0_hx_106 = stable_all ? pr.state("dT0_hx_106", pc::shb(B, 1, 32)) : pr.temp("dT0_hx_106", pc::shb(B, 1, 32));
+    dT2_hx_107 = stable_grads ? pr.state("dT2_hx_107", pc::sh(32, 64)) : pr.temp("dT2_hx_107", pc::sh(32, 64));
+    dB_hx_108 = stable_grads ? pr.state("dB_hx_108", pc::sh(1, 64)) : pr.temp("dB_hx_108", pc::sh(1, 64));
+    b_sumG_xh = pr.temp("b_sumG_xh", pc::sh(1, 32));
+    b_sumG_hx = pr.temp("b_sumG_hx", pc::sh(1, 64));
+    pr.mm(M_x, T_xh, f_xh_Z_1, false, pc::PH_PREDICT);
+    pr.mm(sel0, f_xh_Z_1, f_xh_Z0_2, false, pc::PH_PREDICT);
+    pr.add(f_xh_Z0_2, B_xh, f_xh_z_3, pc::PH_PREDICT);
+    pr.tanh(f_xh_z_3, f_xh_p0_4, pc::PH_PREDICT);
+    pr.one_minus_sq(f_xh_p0_4, f_xh_D0_5, pc::PH_PREDICT);
+    pr.mm(onesK1, f_xh_D0_5, f_xh_Drep_6, false, pc::PH_PREDICT);
+    pr.mul(f_xh_Z_1, f_xh_Drep_6, f_xh_W_7, pc::PH_PREDICT);
+    pr.mul(f_xh_D0_5, f_xh_Z0_2, f_xh_tmp_9, pc::PH_PREDICT);
+    pr.sub(f_xh_p0_4, f_xh_tmp_9, f_xh_corr0_8, pc::PH_PREDICT);
+    pr.mmta(sel0, f_xh_corr0_8, f_xh_corr_10, false, pc::PH_PREDICT);
+    pr.add(f_xh_W_7, f_xh_corr_10, f_xh_pred_11, pc::PH_PREDICT);
+    pr.sub(M_h, f_xh_pred_11, f_xh_E_12, pc::PH_PREDICT);
+    pr.mul(f_xh_E_12, P_xh, f_xh_w_13, pc::PH_PREDICT);
+    pr.mul(f_xh_w_13, f_xh_Drep_6, f_xh_U_14, pc::PH_PREDICT);
+    pr.mm(M_h, T_hx, f_hx_Z_15, false, pc::PH_PREDICT);
+    pr.mm(sel0, f_hx_Z_15, f_hx_Z0_16, false, pc::PH_PREDICT);
+    pr.add(f_hx_Z0_16, B_hx, f_hx_z_17, pc::PH_PREDICT);
+    pr.tanh(f_hx_z_17, f_hx_p0_18, pc::PH_PREDICT);
+    pr.one_minus_sq(f_hx_p0_18, f_hx_D0_19, pc::PH_PREDICT);
+    pr.mm(onesK1, f_hx_D0_19, f_hx_Drep_20, false, pc::PH_PREDICT);
+    pr.mul(f_hx_Z_15, f_hx_Drep_20, f_hx_W_21, pc::PH_PREDICT);
+    pr.mul(f_hx_D0_19, f_hx_Z0_16, f_hx_tmp_23, pc::PH_PREDICT);
+    pr.sub(f_hx_p0_18, f_hx_tmp_23, f_hx_corr0_22, pc::PH_PREDICT);
+    pr.mmta(sel0, f_hx_corr0_22, f_hx_corr_24, false, pc::PH_PREDICT);
+    pr.add(f_hx_W_21, f_hx_corr_24, f_hx_pred_25, pc::PH_PREDICT);
+    pr.sub(M_x, f_hx_pred_25, f_hx_E_26, pc::PH_PREDICT);
+    pr.mul(f_hx_E_26, P_hx, f_hx_w_27, pc::PH_PREDICT);
+    pr.mul(f_hx_w_27, f_hx_Drep_20, f_hx_U_28, pc::PH_PREDICT);
+    pr.clear(g_x_29, pc::PH_INFER);
+    pr.axpy(1.0f, f_hx_w_27, g_x_29, pc::PH_INFER);
+    pr.mmtb(f_xh_U_14, T_xh, gs_xh_30, false, pc::PH_INFER);
+    pr.axpy(-1.0f, gs_xh_30, g_x_29, pc::PH_INFER);
+    pr.mul(f_xh_w_13, f_xh_Z_1, gs2_xh_WZ_31, pc::PH_INFER);
+    pr.mm(sel0, gs2_xh_WZ_31, gs2_xh_WZ0_32, false, pc::PH_INFER);
+    pr.mmta(sel0, gs2_xh_WZ0_32, gs2_xh_WZ0rep_33, false, pc::PH_INFER);
+    pr.sub(gs2_xh_WZ_31, gs2_xh_WZ0rep_33, gs2_xh_WZrest_34, pc::PH_INFER);
+    pr.mul(f_xh_p0_4, f_xh_D0_5, gs2_xh_Ctmp_36, pc::PH_INFER);
+    pr.mulc(-2.0f, gs2_xh_Ctmp_36, gs2_xh_C_35, pc::PH_INFER);
+    pr.mm(onesK1, gs2_xh_C_35, gs2_xh_Crep_37, false, pc::PH_INFER);
+    pr.mul(gs2_xh_WZrest_34, gs2_xh_Crep_37, gs2_xh_Gfull_38, pc::PH_INFER);
+    pr.sum_rows(gs2_xh_Gfull_38, gs2_xh_G_39, false, pc::PH_INFER);
+    pr.mmtb(gs2_xh_G_39, T_xh, gsG_xh_40, false, pc::PH_INFER);
+    pr.mmta(sel0, gsG_xh_40, gsGrep_xh_41, false, pc::PH_INFER);
+    pr.axpy(-1.0f, gsGrep_xh_41, g_x_29, pc::PH_INFER);
+    pr.clear(g_h_42, pc::PH_INFER);
+    pr.axpy(1.0f, f_xh_w_13, g_h_42, pc::PH_INFER);
+    pr.mmtb(f_hx_U_28, T_hx, gs_hx_43, false, pc::PH_INFER);
+    pr.axpy(-1.0f, gs_hx_43, g_h_42, pc::PH_INFER);
+    pr.mul(f_hx_w_27, f_hx_Z_15, gs2_hx_WZ_44, pc::PH_INFER);
+    pr.mm(sel0, gs2_hx_WZ_44, gs2_hx_WZ0_45, false, pc::PH_INFER);
+    pr.mmta(sel0, gs2_hx_WZ0_45, gs2_hx_WZ0rep_46, false, pc::PH_INFER);
+    pr.sub(gs2_hx_WZ_44, gs2_hx_WZ0rep_46, gs2_hx_WZrest_47, pc::PH_INFER);
+    pr.mul(f_hx_p0_18, f_hx_D0_19, gs2_hx_Ctmp_49, pc::PH_INFER);
+    pr.mulc(-2.0f, gs2_hx_Ctmp_49, gs2_hx_C_48, pc::PH_INFER);
+    pr.mm(onesK1, gs2_hx_C_48, gs2_hx_Crep_50, false, pc::PH_INFER);
+    pr.mul(gs2_hx_WZrest_47, gs2_hx_Crep_50, gs2_hx_Gfull_51, pc::PH_INFER);
+    pr.sum_rows(gs2_hx_Gfull_51, gs2_hx_G_52, false, pc::PH_INFER);
+    pr.mmtb(gs2_hx_G_52, T_hx, gsG_hx_53, false, pc::PH_INFER);
+    pr.mmta(sel0, gsG_hx_53, gsGrep_hx_54, false, pc::PH_INFER);
+    pr.axpy(-1.0f, gsGrep_hx_54, g_h_42, pc::PH_INFER);
+    pr.axpy(-0.0500000007f, g_h_42, M_h, pc::PH_INFER);
+    pr.mm(M_x, T_xh, l_xh_Z_55, false, pc::PH_LEARN);
+    pr.mm(sel0, l_xh_Z_55, l_xh_Z0_56, false, pc::PH_LEARN);
+    pr.add(l_xh_Z0_56, B_xh, l_xh_z_57, pc::PH_LEARN);
+    pr.tanh(l_xh_z_57, l_xh_p0_58, pc::PH_LEARN);
+    pr.one_minus_sq(l_xh_p0_58, l_xh_D0_59, pc::PH_LEARN);
+    pr.mm(onesK1, l_xh_D0_59, l_xh_Drep_60, false, pc::PH_LEARN);
+    pr.mul(l_xh_Z_55, l_xh_Drep_60, l_xh_W_61, pc::PH_LEARN);
+    pr.mul(l_xh_D0_59, l_xh_Z0_56, l_xh_tmp_63, pc::PH_LEARN);
+    pr.sub(l_xh_p0_58, l_xh_tmp_63, l_xh_corr0_62, pc::PH_LEARN);
+    pr.mmta(sel0, l_xh_corr0_62, l_xh_corr_64, false, pc::PH_LEARN);
+    pr.add(l_xh_W_61, l_xh_corr_64, l_xh_pred_65, pc::PH_LEARN);
+    pr.sub(M_h, l_xh_pred_65, l_xh_E_66, pc::PH_LEARN);
+    pr.mul(l_xh_E_66, P_xh, l_xh_w_67, pc::PH_LEARN);
+    pr.mul(l_xh_w_67, l_xh_Drep_60, l_xh_U_68, pc::PH_LEARN);
+    pr.mul(l_xh_w_67, l_xh_Z_55, l_xh_WZ_69, pc::PH_LEARN);
+    pr.mm(sel0, l_xh_WZ_69, l_xh_WZ0_70, false, pc::PH_LEARN);
+    pr.mmta(sel0, l_xh_WZ0_70, l_xh_WZ0rep_71, false, pc::PH_LEARN);
+    pr.sub(l_xh_WZ_69, l_xh_WZ0rep_71, l_xh_WZrest_72, pc::PH_LEARN);
+    pr.mul(l_xh_p0_58, l_xh_D0_59, l_xh_Ctmp_74, pc::PH_LEARN);
+    pr.mulc(-2.0f, l_xh_Ctmp_74, l_xh_C_73, pc::PH_LEARN);
+    pr.mm(onesK1, l_xh_C_73, l_xh_Crep_75, false, pc::PH_LEARN);
+    pr.mul(l_xh_WZrest_72, l_xh_Crep_75, l_xh_Gfull_76, pc::PH_LEARN);
+    pr.sum_rows(l_xh_Gfull_76, l_xh_G_77, false, pc::PH_LEARN);
+    pr.mmta(M_x, l_xh_U_68, dT_xh_78, false, pc::PH_LEARN);
+    pr.axpy(lr, dT_xh_78, T_xh, pc::PH_LEARN);
+    pr.mm(sel0, M_x, dT0_xh_79, false, pc::PH_LEARN);
+    pr.mmta(dT0_xh_79, l_xh_G_77, dT2_xh_80, false, pc::PH_LEARN);
+    pr.axpy(lr, dT2_xh_80, T_xh, pc::PH_LEARN);
+    pr.sum_rows(l_xh_U_68, dB_xh_81, false, pc::PH_LEARN);
+    pr.sum_rows(l_xh_G_77, b_sumG_xh, false, pc::PH_LEARN);
+    pr.add(dB_xh_81, b_sumG_xh, dB_xh_81, pc::PH_LEARN);
+    pr.axpy(lr, dB_xh_81, B_xh, pc::PH_LEARN);
+    pr.mm(M_h, T_hx, l_hx_Z_82, false, pc::PH_LEARN);
+    pr.mm(sel0, l_hx_Z_82, l_hx_Z0_83, false, pc::PH_LEARN);
+    pr.add(l_hx_Z0_83, B_hx, l_hx_z_84, pc::PH_LEARN);
+    pr.tanh(l_hx_z_84, l_hx_p0_85, pc::PH_LEARN);
+    pr.one_minus_sq(l_hx_p0_85, l_hx_D0_86, pc::PH_LEARN);
+    pr.mm(onesK1, l_hx_D0_86, l_hx_Drep_87, false, pc::PH_LEARN);
+    pr.mul(l_hx_Z_82, l_hx_Drep_87, l_hx_W_88, pc::PH_LEARN);
+    pr.mul(l_hx_D0_86, l_hx_Z0_83, l_hx_tmp_90, pc::PH_LEARN);
+    pr.sub(l_hx_p0_85, l_hx_tmp_90, l_hx_corr0_89, pc::PH_LEARN);
+    pr.mmta(sel0, l_hx_corr0_89, l_hx_corr_91, false, pc::PH_LEARN);
+    pr.add(l_hx_W_88, l_hx_corr_91, l_hx_pred_92, pc::PH_LEARN);
+    pr.sub(M_x, l_hx_pred_92, l_hx_E_93, pc::PH_LEARN);
+    pr.mul(l_hx_E_93, P_hx, l_hx_w_94, pc::PH_LEARN);
+    pr.mul(l_hx_w_94, l_hx_Drep_87, l_hx_U_95, pc::PH_LEARN);
+    pr.mul(l_hx_w_94, l_hx_Z_82, l_hx_WZ_96, pc::PH_LEARN);
+    pr.mm(sel0, l_hx_WZ_96, l_hx_WZ0_97, false, pc::PH_LEARN);
+    pr.mmta(sel0, l_hx_WZ0_97, l_hx_WZ0rep_98, false, pc::PH_LEARN);
+    pr.sub(l_hx_WZ_96, l_hx_WZ0rep_98, l_hx_WZrest_99, pc::PH_LEARN);
+    pr.mul(l_hx_p0_85, l_hx_D0_86, l_hx_Ctmp_101, pc::PH_LEARN);
+    pr.mulc(-2.0f, l_hx_Ctmp_101, l_hx_C_100, pc::PH_LEARN);
+    pr.mm(onesK1, l_hx_C_100, l_hx_Crep_102, false, pc::PH_LEARN);
+    pr.mul(l_hx_WZrest_99, l_hx_Crep_102, l_hx_Gfull_103, pc::PH_LEARN);
+    pr.sum_rows(l_hx_Gfull_103, l_hx_G_104, false, pc::PH_LEARN);
+    pr.mmta(M_h, l_hx_U_95, dT_hx_105, false, pc::PH_LEARN);
+    pr.axpy(lr, dT_hx_105, T_hx, pc::PH_LEARN);
+    pr.mm(sel0, M_h, dT0_hx_106, false, pc::PH_LEARN);
+    pr.mmta(dT0_hx_106, l_hx_G_104, dT2_hx_107, false, pc::PH_LEARN);
+    pr.axpy(lr, dT2_hx_107, T_hx, pc::PH_LEARN);
+    pr.sum_rows(l_hx_U_95, dB_hx_108, false, pc::PH_LEARN);
+    pr.sum_rows(l_hx_G_104, b_sumG_hx, false, pc::PH_LEARN);
+    pr.add(dB_hx_108, b_sumG_hx, dB_hx_108, pc::PH_LEARN);
+    pr.axpy(lr, dB_hx_108, B_hx, pc::PH_LEARN);
+}
+
+inline void PeModel::init_bench() {
+    pr.reset_states();
+    pr.seed(20260101u);
+    pr.fill_uniform(M_x, -0.9f, 0.9f);
+    pr.fill_uniform(M_h, -0.9f, 0.9f);
+    pr.fill_uniform(T_xh, -0.05f, 0.05f);
+    pr.fill_uniform(T_hx, -0.05f, 0.05f);
+    pr.fill(B_xh, 0.f);
+    pr.fill(B_hx, 0.f);
+    pr.fill_uniform(P_xh, 0.8f, 1.2f);
+    pr.fill_uniform(P_hx, 0.8f, 1.2f);
+    pr.fill(sel0, 0.f);
+    pr.ptr(sel0)[0] = 1.f;
+    pr.fill(onesK1, 1.f);
+}
+
+}  // namespace pe_bench

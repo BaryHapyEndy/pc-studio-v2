@@ -1,0 +1,6 @@
+schedule : gen_comp1 (fusion=compound, 10 fwd + 1 slow)
+ops      : 9 + 4 = 13 / 轮, 1000 步
+arena    : 345024 B (1 块缓冲区, 336.9 KB)
+time     : 19.75 ms, 19.75 us/step (best of 5)
+state    : |M0|^2=16.7028 |T0|^2=219.77 |B0|^2=10.2853
+check    : 有限且非零 OK
